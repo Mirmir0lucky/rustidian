@@ -1,11 +1,23 @@
 name: release
 on:
   push:
-    tags: ["v*"]
+    branches: ["**"]
+  workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: release
+env:
+  VERSION: 0.4.${{ github.run_number }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release view "v$VERSION" || gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "v$VERSION" --notes "$GITHUB_SHA"
   build:
+    needs: draft
     strategy:
       fail-fast: false
       matrix:
@@ -23,9 +35,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libvulkan-dev libfontconfig-dev libfreetype-dev libasound2-dev libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+      - run: cargo test --release --target ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       - shell: bash
-        run: cp target/${{ matrix.target }}/release/rustidian${{ matrix.ext }} rustidian-${{ matrix.target }}${{ matrix.ext }}
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: rustidian-${{ matrix.target }}${{ matrix.ext }}
+        run: |
+          cp target/${{ matrix.target }}/release/rustidian${{ matrix.ext }} rustidian-${{ matrix.target }}${{ matrix.ext }}
+          gh release upload "v$VERSION" rustidian-${{ matrix.target }}${{ matrix.ext }} --clobber
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh release edit "v$VERSION" --draft=false --latest

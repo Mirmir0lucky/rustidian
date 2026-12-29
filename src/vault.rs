@@ -44,11 +44,52 @@ pub fn links(text: &str) -> Vec<String> {
     out
 }
 
+/// Metindeki `#etiket`ler.
+pub fn tags(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix('#'))
+        .map(|w| w.trim_end_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|w| w.starts_with(|c: char| c.is_alphabetic()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Kod blokları dışındaki başlıklar.
+pub fn outline(text: &str) -> Vec<String> {
+    let mut code = false;
+    text.lines()
+        .filter(|line| {
+            if line.starts_with("```") {
+                code = !code;
+            }
+            !code && line.starts_with('#') && line.trim_start_matches('#').starts_with(' ')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn rename_links(text: &str, old: &str, new: &str) -> String {
+    ["]]", "|", "#"].iter().fold(text.to_string(), |t, end| {
+        t.replace(&format!("[[{old}{end}"), &format!("[[{new}{end}"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn wikilinks() {
         let found = super::links("[[B|x]] [[A#y]] [[A]] [[]] [[açık");
         assert_eq!(found, ["A", "B"]);
+    }
+
+    #[test]
+    fn tags_outline_rename() {
+        let text = "# Bir\n#etiket, #2\n```\n# kod\n```";
+        assert_eq!(super::tags(text), ["etiket"]);
+        assert_eq!(super::outline(text), ["# Bir"]);
+        assert_eq!(super::rename_links("[[a|x]] [[ab]]", "a", "c"), "[[c|x]] [[ab]]");
     }
 }

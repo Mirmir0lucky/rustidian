@@ -3,7 +3,7 @@ Rust + GPUI Kit ile yerel Markdown not uygulaması.
 
     cargo run -- /not/klasoru
 
-Sürüm: Cargo.toml'daki version'ı artır, commit at, `git tag v0.1.0 && git push --tags`.
+Sürüm: her push otomatik olarak v0.4.N release’i yayınlar.
 
 ## Roadmap
 - [ ] v0.1 iskelet, release, otomatik güncelleme

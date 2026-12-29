@@ -1,4 +1,4 @@
-use std::{fs, io::Write, path::PathBuf};
+use std::{collections::HashSet, fs, io::Write, path::PathBuf};
 
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{Theme, ThemeMode};
@@ -19,6 +19,7 @@ struct App {
     current: Option<PathBuf>,
     tabs: Vec<PathBuf>,
     show_left: bool,
+    collapsed: HashSet<PathBuf>,
     show_right: bool,
     backlinks: Vec<PathBuf>,
     status: String,
@@ -29,7 +30,7 @@ struct App {
 
 impl App {
     fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Ara / Enter: yeni not"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Ara, Enter: yeni not, >: komut"));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx).language("markdown").line_number(true)
         });
@@ -37,7 +38,11 @@ impl App {
             cx.subscribe_in(&search, window, |this, search, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let name = search.read(cx).value().trim().to_string();
-                    this.open_name(&name, window, cx);
+                    match name.strip_prefix('>') {
+                        Some(cmd) => this.command(cmd.trim(), window, cx),
+                        None => this.open_name(&name, window, cx),
+                    }
+                    search.update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 cx.notify();
             }),
@@ -61,6 +66,7 @@ impl App {
             current: None,
             tabs: Vec::new(),
             show_left: true,
+            collapsed: HashSet::new(),
             show_right: true,
             backlinks: Vec::new(),
             status: String::new(),
@@ -139,6 +145,85 @@ impl App {
         cx.notify();
     }
 
+    fn command(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (cmd, arg) = input.split_once(' ').unwrap_or((input, ""));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        match cmd {
+            "günlük" => self.open_name(&today, window, cx),
+            "sil" => self.delete(window, cx),
+            "adlandır" => self.rename(arg.trim(), window, cx),
+            "şablon" => self.template(arg.trim(), &today, window, cx),
+            _ => self.status = format!("Bilinmeyen komut: {cmd}"),
+        }
+        cx.notify();
+    }
+
+    /// Silinen not kalıcı olarak gitmez, `.trash` klasörüne taşınır.
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current.clone() else { return };
+        let trash = self.root.join(".trash");
+        let stamp = chrono::Local::now().timestamp_millis();
+        let target = trash.join(format!("{}-{stamp}.md", vault::name(&path)));
+        if let Err(e) = fs::create_dir_all(&trash).and_then(|_| fs::rename(&path, target)) {
+            self.status = format!("Silinemedi: {e}");
+            return;
+        }
+        self.notes = vault::notes(&self.root);
+        if let Some(i) = self.tabs.iter().position(|p| p == &path) {
+            self.close(i, window, cx);
+        }
+    }
+
+    fn rename(&mut self, new: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current.clone() else { return };
+        let taken = self.notes.iter().any(|p| vault::name(p) == new);
+        if new.is_empty() || new.starts_with('.') || new.contains(['/', '\\', ':']) || taken {
+            self.status = "Bu ad kullanılamaz".into();
+            return;
+        }
+        let target = path.with_file_name(format!("{new}.md"));
+        if target.exists() {
+            self.status = "Bu ad kullanılamaz".into();
+            return;
+        }
+        if let Err(e) = fs::rename(&path, &target) {
+            self.status = format!("Adlandırılamadı: {e}");
+            return;
+        }
+        let old = vault::name(&path);
+        self.notes = vault::notes(&self.root);
+        let mut failed = 0;
+        for note in &self.notes {
+            let Ok(text) = fs::read_to_string(note) else { continue };
+            let updated = vault::rename_links(&text, &old, new);
+            if updated != text && fs::write(note, updated).is_err() {
+                failed += 1;
+            }
+        }
+        for tab in self.tabs.iter_mut().filter(|t| **t == path) {
+            *tab = target.clone();
+        }
+        self.open(target, window, cx);
+        if failed > 0 {
+            self.status = format!("{failed} notta bağlantı güncellenemedi");
+        }
+    }
+
+    /// `templates/<ad>.md` içeriğini açık notun sonuna ekler.
+    fn template(&mut self, name: &str, today: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current.clone() else { return };
+        let source = self.root.join("templates").join(format!("{name}.md"));
+        let result = fs::read_to_string(source).and_then(|t| {
+            let mut text = self.editor.read(cx).value().to_string();
+            text.push_str(&t.replace("{{date}}", today));
+            fs::write(&path, &text)
+        });
+        match result {
+            Ok(()) => self.open(path, window, cx),
+            Err(e) => self.status = format!("Şablon eklenemedi: {e}"),
+        }
+    }
+
     fn row(&self, id: (&'static str, usize), label: String) -> Stateful<Div> {
         div()
             .id(id)
@@ -154,27 +239,81 @@ impl App {
 impl Render for App {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
-        let files: Vec<_> = self
-            .notes
-            .iter()
-            .filter(|p| {
-                let rel = p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy();
-                query.is_empty()
-                    || rel.to_lowercase().contains(&query)
-                    || fs::read_to_string(p).is_ok_and(|t| t.to_lowercase().contains(&query))
-            })
-            .enumerate()
-            .map(|(i, path)| {
-                let rel = path.strip_prefix(&self.root).unwrap_or(path).with_extension("");
-                let path = path.clone();
-                self.row(("file", i), rel.display().to_string())
+        let mut files: Vec<Stateful<Div>> = Vec::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for (i, path) in self.notes.iter().enumerate() {
+            let rel = path.strip_prefix(&self.root).unwrap_or(path);
+            let matches = query.is_empty()
+                || rel.to_string_lossy().to_lowercase().contains(&query)
+                || fs::read_to_string(path).is_ok_and(|t| t.to_lowercase().contains(&query));
+            if !matches {
+                continue;
+            }
+            // Arama sırasında tüm klasörler açık sayılır.
+            let mut hidden = false;
+            let mut dir = PathBuf::new();
+            let mut depth = 0;
+            for part in rel.parent().into_iter().flat_map(|p| p.components()) {
+                dir.push(part);
+                let closed = query.is_empty() && self.collapsed.contains(&dir);
+                if !hidden && seen.insert(dir.clone()) {
+                    let arrow = if closed { "▸" } else { "▾" };
+                    let label = format!("{arrow} {}", part.as_os_str().to_string_lossy());
+                    let key = dir.clone();
+                    files.push(
+                        self.row(("dir", seen.len()), label)
+                            .pl(px(8. + 14. * depth as f32))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.collapsed.remove(&key) {
+                                    this.collapsed.insert(key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                hidden |= closed;
+                depth += 1;
+            }
+            if hidden {
+                continue;
+            }
+            let target = path.clone();
+            files.push(
+                self.row(("file", i), vault::name(path))
+                    .pl(px(8. + 14. * depth as f32))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open(path.clone(), window, cx)
+                        this.open(target.clone(), window, cx)
+                    })),
+            );
+        }
+
+        if query.starts_with('>') {
+            for (i, help) in [">günlük", ">adlandır yeni ad", ">sil", ">şablon ad"].iter().enumerate() {
+                files.push(self.row(("help", i), help.to_string()));
+            }
+        }
+
+        let text = self.editor.read(cx).value();
+        let shown: &str = if self.current.is_some() { &text } else { "" };
+        let outline: Vec<_> = vault::outline(shown)
+            .into_iter()
+            .map(|h| div().px_2().child(h))
+            .collect();
+        let tags: Vec<_> = vault::tags(shown)
+            .into_iter()
+            .enumerate()
+            .map(|(i, tag)| {
+                let label = format!("#{tag}");
+                let value = label.clone();
+                self.row(("tag", i), label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_left = true;
+                        this.search
+                            .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                        cx.notify();
                     }))
             })
             .collect();
-
-        let text = self.editor.read(cx).value();
         let links = if self.current.is_some() { vault::links(&text) } else { Vec::new() };
         let links: Vec<_> = links
             .into_iter()
@@ -299,7 +438,11 @@ impl Render for App {
             .child("Bağlantılar")
             .children(links)
             .child("Geri bağlantılar")
-            .children(backlinks);
+            .children(backlinks)
+            .child("Etiketler")
+            .children(tags)
+            .child("Anahat")
+            .children(outline);
 
         div()
             .flex()
