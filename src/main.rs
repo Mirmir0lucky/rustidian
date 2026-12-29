@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::{collections::HashSet, fs, io::Write, path::PathBuf};
 
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -13,6 +15,7 @@ enum Choice {
     Command(&'static str),
 }
 
+mod board;
 mod updater;
 mod vault;
 
@@ -30,6 +33,12 @@ struct Rustidian {
     reading: bool,
     split: bool,
     table: bool,
+    graph: bool,
+    board: bool,
+    cards: std::collections::HashMap<String, (f32, f32)>,
+    drag: Option<(String, Point<Pixels>)>,
+    /// Açık notun diskte bilinen son hali.
+    disk: String,
     light: bool,
     /// Some(true): komut paleti, Some(false): hızlı geçiş.
     palette: Option<bool>,
@@ -79,13 +88,27 @@ impl Rustidian {
                 if let Some(path) = &this.current {
                     let text = editor.read(cx).value();
                     this.status = match fs::write(path, text.as_bytes()) {
-                        Ok(()) => "Kaydedildi".into(),
+                        Ok(()) => {
+                            this.disk = text.to_string();
+                            "Kaydedildi".into()
+                        }
                         Err(e) => format!("Kaydedilemedi: {e}"),
                     };
                     cx.notify();
                 }
             }),
         ];
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                if this.update_in(cx, |this, window, cx| this.refresh(window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             notes: vault::notes(&root),
             root,
@@ -94,6 +117,11 @@ impl Rustidian {
             reading: false,
             split: false,
             table: false,
+            graph: false,
+            board: false,
+            cards: board::load(&root),
+            drag: None,
+            disk: String::new(),
             light: false,
             palette: None,
             query,
@@ -130,6 +158,7 @@ impl Rustidian {
             self.tabs.push(path.clone());
         }
         self.current = Some(path);
+        self.disk = text.clone();
         self.status.clear();
         self.editor.update(cx, |state, cx| state.set_value(text, window, cx));
         cx.notify();
@@ -137,17 +166,21 @@ impl Rustidian {
 
     /// Ada göre açar, yoksa vault kökünde oluşturur.
     fn open_name(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', ':']) {
+        // `klasör/not` yazılabilir; gizli ya da boş parçalar (`..` dahil) reddedilir.
+        if name.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.contains(['\\', ':'])) {
             return;
         }
-        if let Some(path) = self.notes.iter().find(|p| vault::name(p) == name).cloned() {
+        let exact = self.root.join(format!("{name}.md"));
+        let found = self
+            .notes
+            .iter()
+            .find(|p| **p == exact || (!name.contains('/') && vault::name(p) == name));
+        if let Some(path) = found.cloned() {
             return self.open(path, window, cx);
         }
         let path = self.root.join(format!("{name}.md"));
-        let created = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let created = fs::create_dir_all(path.parent().unwrap_or(&self.root))
+            .and_then(|_| fs::OpenOptions::new().write(true).create_new(true).open(&path))
             .and_then(|mut f| f.flush());
         match created {
             Ok(()) => {
@@ -186,6 +219,8 @@ impl Rustidian {
             "oku" => self.reading = !self.reading,
             "böl" => self.split = !self.split,
             "tablo" => self.table = !self.table,
+            "graf" => self.graph = !self.graph,
+            "tuval" => self.board = !self.board,
             "tema" => {
                 self.light = !self.light;
                 let mode = if self.light { ThemeMode::Light } else { ThemeMode::Dark };
@@ -286,6 +321,8 @@ impl Rustidian {
                 ("Okuma modunu aç/kapat", "oku"),
                 ("Yan yana önizleme", "böl"),
                 ("Özellik tablosu", "tablo"),
+                ("Grafik görünümü", "graf"),
+                ("Tuval", "tuval"),
                 ("Açık/koyu tema", "tema"),
                 ("Git ile eşitle", "eşitle"),
                 ("Sol paneli aç/kapat", "sol"),
@@ -384,6 +421,84 @@ impl Rustidian {
         out
     }
 
+    /// Dışarıdan yapılan değişiklikleri alır.
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let notes = vault::notes(&self.root);
+        if notes != self.notes {
+            self.notes = notes;
+            cx.notify();
+        }
+        let Some(path) = &self.current else { return };
+        let Ok(text) = fs::read_to_string(path) else { return };
+        if text != self.disk {
+            self.disk = text.clone();
+            self.editor.update(cx, |s, cx| s.set_value(text, window, cx));
+            self.status = "Dışarıda değişti, yenilendi".into();
+            cx.notify();
+        }
+    }
+
+    /// Notlar bir çember üzerinde, wikilink'ler aralarında çizgi.
+    fn graph_view(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let count = self.notes.len().max(1) as f32;
+        let at: Vec<(f32, f32)> = (0..self.notes.len())
+            .map(|i| {
+                let a = i as f32 / count * std::f32::consts::TAU;
+                (360. + 270. * a.cos(), 320. + 270. * a.sin())
+            })
+            .collect();
+        let names: Vec<String> = self.notes.iter().map(|p| vault::name(p)).collect();
+        let mut edges = Vec::new();
+        for (i, path) in self.notes.iter().enumerate() {
+            for link in vault::links(&fs::read_to_string(path).unwrap_or_default()) {
+                if let Some(j) = names.iter().position(|n| *n == link) {
+                    edges.push((at[i], at[j]));
+                }
+            }
+        }
+        let color = self.color(HOVER);
+        let lines = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let place = |p: (f32, f32)| bounds.origin + point(px(p.0), px(p.1));
+                for (from, to) in edges {
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    path.move_to(place(from));
+                    path.line_to(place(to));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let nodes: Vec<_> = names
+            .into_iter()
+            .zip(at)
+            .enumerate()
+            .map(|(i, (name, (x, y)))| {
+                let path = self.notes[i].clone();
+                self.row(("node", i), format!("● {name}"))
+                    .absolute()
+                    .left(px(x - 12.))
+                    .top(px(y - 12.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.graph = false;
+                        this.open(path.clone(), window, cx)
+                    }))
+            })
+            .collect();
+        div().id("graph").size_full().overflow_scroll().child(
+            div()
+                .relative()
+                .w(px(760.))
+                .h(px(660.))
+                .child(lines)
+                .children(nodes),
+        )
+    }
+
     fn row(&self, id: (&'static str, usize), label: String) -> Stateful<Div> {
         div()
             .id(id)
@@ -451,7 +566,7 @@ impl Render for Rustidian {
         }
 
         if query.starts_with('>') {
-            for (i, help) in [">oku", ">böl", ">tablo", ">tema", ">eşitle", ">günlük", ">adlandır yeni ad", ">sil", ">şablon ad"].iter().enumerate() {
+            for (i, help) in [">oku", ">böl", ">tablo", ">graf", ">tuval", ">tema", ">eşitle", ">günlük", ">adlandır yeni ad", ">sil", ">şablon ad"].iter().enumerate() {
                 files.push(self.row(("help", i), help.to_string()));
             }
         }
@@ -596,6 +711,8 @@ impl Render for Rustidian {
             .child(div().id("tabs").flex().bg(self.color(SIDE)).overflow_x_scroll().children(tabs))
             .child(
                 div().flex_1().min_h_0().p_2().child(match self.current {
+                    _ if self.board => self.board_view(cx).into_any_element(),
+                    _ if self.graph => self.graph_view(cx).into_any_element(),
                     _ if self.table => TextView::markdown("table", self.property_table())
                         .scrollable(true)
                         .into_any_element(),
@@ -685,12 +802,47 @@ impl Render for Rustidian {
     }
 }
 
+/// Parametre > son açılan klasör > `~/Rustidian`.
+fn vault_root() -> PathBuf {
+    let home: PathBuf = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(|| ".".into(), PathBuf::from);
+    let memo = home.join(".rustidian-vault");
+    if let Some(arg) = std::env::args_os().nth(1) {
+        let path = PathBuf::from(arg);
+        if let Ok(full) = std::path::absolute(&path) {
+            if full.is_dir() {
+                let _ = fs::write(&memo, full.to_string_lossy().as_bytes());
+            }
+        }
+        return path;
+    }
+    if let Ok(saved) = fs::read_to_string(&memo) {
+        let path = PathBuf::from(saved.trim());
+        if path.is_dir() {
+            return path;
+        }
+    }
+    let path = home.join("Rustidian");
+    let _ = fs::create_dir_all(&path);
+    path
+}
+
 fn main() {
     updater::spawn();
-    let root: PathBuf = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ".".into());
+    let root = vault_root();
+
+    // Not klasöründeki `.rustidian-keys`: `gecis=ctrl-k` ve `palet=ctrl-j` satırları.
+    let config = fs::read_to_string(root.join(".rustidian-keys")).unwrap_or_default();
+    let key = |name: &str, default: &str| {
+        config
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(k, v)| k.trim() == name && Keystroke::parse(v.trim()).is_ok())
+            .map_or(default.to_string(), |(_, v)| v.trim().to_string())
+    };
+    let switch = key("gecis", "secondary-o");
+    let palette = key("palet", "secondary-p");
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -698,8 +850,8 @@ fn main() {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             cx.bind_keys([
-                KeyBinding::new("secondary-o", QuickSwitch, None),
-                KeyBinding::new("secondary-p", CommandPalette, None),
+                KeyBinding::new(&switch, QuickSwitch, None),
+                KeyBinding::new(&palette, CommandPalette, None),
             ]);
             gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 cx.new(|cx| Rustidian::new(root, window, cx))

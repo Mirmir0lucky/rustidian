@@ -47,6 +47,14 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/rustidian${{ matrix.ext }} rustidian-${{ matrix.target }}${{ matrix.ext }}
           gh release upload "v$VERSION" rustidian-${{ matrix.target }}${{ matrix.ext }} --clobber
+      # Adında hedef üçlüsü olmamalı, yoksa güncelleyici kurulum dosyasını indirebilir.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          gh release upload "v$env:VERSION" RustidianSetup.exe --clobber
   publish:
     needs: build
     runs-on: ubuntu-latest
