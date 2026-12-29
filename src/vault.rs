@@ -77,8 +77,42 @@ pub fn rename_links(text: &str, old: &str, new: &str) -> String {
     })
 }
 
+/// Dosya başındaki `---` bloğundaki özellikler. Listeler virgülle birleştirilir.
+pub fn properties(text: &str) -> Vec<(String, String)> {
+    let mut lines = text.lines();
+    if lines.next() != Some("---") {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if line == "---" {
+            return out;
+        }
+        if let Some(item) = line.trim_start().strip_prefix("- ") {
+            if let Some((_, value)) = out.last_mut() {
+                if !value.is_empty() {
+                    value.push_str(", ");
+                }
+                value.push_str(item.trim());
+            }
+        } else if let Some((key, value)) = line.split_once(':') {
+            out.push((key.trim().to_string(), value.trim().to_string()));
+        }
+    }
+    // Kapanış yoksa bu bir özellik bloğu değildir.
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn properties() {
+        let found = super::properties("---\na: 1\ntags:\n  - x\n  - y\n---\nmetin");
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(found, [pair("a", "1"), pair("tags", "x, y")]);
+        assert!(super::properties("---\na: 1").is_empty());
+    }
+
     #[test]
     fn wikilinks() {
         let found = super::links("[[B|x]] [[A#y]] [[A]] [[]] [[açık");
