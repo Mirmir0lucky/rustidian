@@ -146,11 +146,17 @@ impl Rustidian {
             }
         };
         let target = vault::name(&path);
+        let relative = path
+            .strip_prefix(&self.root)
+            .unwrap_or(&path)
+            .with_extension("")
+            .to_string_lossy()
+            .replace('\\', "/");
         self.backlinks = self
             .notes
             .iter()
             .filter(|p| {
-                fs::read_to_string(p).is_ok_and(|t| vault::links(&t).contains(&target))
+                fs::read_to_string(p).is_ok_and(|t| vault::links(&t).iter().any(|l| *l == target || *l == relative))
             })
             .cloned()
             .collect();
@@ -216,6 +222,14 @@ impl Rustidian {
         match cmd {
             "günlük" => self.open_name(&today, window, cx),
             "sil" => self.delete(window, cx),
+            "imle" => self.bookmark(),
+            "rastgele" => {
+                let seed = chrono::Local::now().timestamp_subsec_nanos() as usize;
+                if let Some(path) = self.notes.get(seed % self.notes.len().max(1)).cloned() {
+                    self.open(path, window, cx);
+                }
+            }
+            "kopyala" => self.duplicate(window, cx),
             "oku" => self.reading = !self.reading,
             "böl" => self.split = !self.split,
             "tablo" => self.table = !self.table,
@@ -247,6 +261,7 @@ impl Rustidian {
             return;
         }
         self.notes = vault::notes(&self.root);
+        self.move_bookmark(&vault::name(&path), None);
         if let Some(i) = self.tabs.iter().position(|p| p == &path) {
             self.close(i, window, cx);
         }
@@ -269,11 +284,24 @@ impl Rustidian {
             return;
         }
         let old = vault::name(&path);
+        let relative = |p: &std::path::Path| {
+            p.strip_prefix(&self.root)
+                .unwrap_or(p)
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let (old_path, new_path) = (relative(&path), relative(&target));
         self.notes = vault::notes(&self.root);
+        // Aynı adlı başka not varsa yalın `[[ad]]` bağlantıları ona ait olabilir.
+        let unique = !self.notes.iter().any(|p| vault::name(p) == old);
         let mut failed = 0;
         for note in &self.notes {
             let Ok(text) = fs::read_to_string(note) else { continue };
-            let updated = vault::rename_links(&text, &old, new);
+            let mut updated = vault::rename_links(&text, &old_path, &new_path);
+            if unique {
+                updated = vault::rename_links(&updated, &old, new);
+            }
             if updated != text && fs::write(note, updated).is_err() {
                 failed += 1;
             }
@@ -282,6 +310,7 @@ impl Rustidian {
             *tab = target.clone();
         }
         self.open(target, window, cx);
+        self.move_bookmark(&old, Some(new));
         if failed > 0 {
             self.status = format!("{failed} notta bağlantı güncellenemedi");
         }
@@ -322,6 +351,9 @@ impl Rustidian {
                 ("Yan yana önizleme", "böl"),
                 ("Özellik tablosu", "tablo"),
                 ("Grafik görünümü", "graf"),
+                ("Yer imine ekle/çıkar", "imle"),
+                ("Rastgele not", "rastgele"),
+                ("Notun kopyasını oluştur", "kopyala"),
                 ("Tuval", "tuval"),
                 ("Açık/koyu tema", "tema"),
                 ("Git ile eşitle", "eşitle"),
@@ -343,7 +375,7 @@ impl Rustidian {
         };
         all.into_iter()
             .filter(|(label, _)| label.to_lowercase().contains(&query))
-            .take(12)
+            .take(20)
             .collect()
     }
 
@@ -499,6 +531,64 @@ impl Rustidian {
         )
     }
 
+    /// Yer imleri not adı olarak `.rustidian-bookmarks` dosyasında tutulur.
+    fn bookmarks(&self) -> Vec<String> {
+        fs::read_to_string(self.root.join(".rustidian-bookmarks"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn bookmark(&mut self) {
+        let Some(path) = &self.current else { return };
+        let name = vault::name(path);
+        let mut marks = self.bookmarks();
+        match marks.iter().position(|m| *m == name) {
+            Some(i) => {
+                marks.remove(i);
+            }
+            None => marks.push(name),
+        }
+        if let Err(e) = fs::write(self.root.join(".rustidian-bookmarks"), marks.join("\n")) {
+            self.status = format!("Yer imi kaydedilemedi: {e}");
+        }
+    }
+
+    /// Yer imini yeni ada taşır; `new` yoksa siler.
+    fn move_bookmark(&mut self, old: &str, new: Option<&str>) {
+        if self.notes.iter().any(|p| vault::name(p) == old) {
+            return; // Aynı adlı başka not var, imi ona kalsın.
+        }
+        let marks = self.bookmarks();
+        if !marks.iter().any(|m| m == old) {
+            return;
+        }
+        let marks: Vec<String> = marks
+            .into_iter()
+            .filter_map(|m| if m == old { new.map(str::to_string) } else { Some(m) })
+            .collect();
+        if let Err(e) = fs::write(self.root.join(".rustidian-bookmarks"), marks.join("\n")) {
+            self.status = format!("Yer imi güncellenemedi: {e}");
+        }
+    }
+
+    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.current.clone() else { return };
+        let name = vault::name(&path);
+        let target = (1..1000)
+            .map(|n| path.with_file_name(format!("{name} kopya {n}.md")))
+            .find(|p| !p.exists());
+        let Some(target) = target else { return };
+        match fs::copy(&path, &target) {
+            Ok(_) => {
+                self.notes = vault::notes(&self.root);
+                self.open(target, window, cx);
+            }
+            Err(e) => self.status = format!("Kopyalanamadı: {e}"),
+        }
+    }
+
     fn row(&self, id: (&'static str, usize), label: String) -> Stateful<Div> {
         div()
             .id(id)
@@ -565,8 +655,30 @@ impl Render for Rustidian {
             );
         }
 
+        if query == "#" {
+            let mut all: Vec<String> = self
+                .notes
+                .iter()
+                .flat_map(|p| vault::tags(&fs::read_to_string(p).unwrap_or_default()))
+                .collect();
+            all.sort();
+            all.dedup();
+            // Dosya listesinin yerine etiketleri göster.
+            files.clear();
+            for (i, tag) in all.into_iter().enumerate() {
+                let value = format!("#{tag}");
+                files.push(self.row(("all-tag", i), value.clone()).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.search
+                            .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                        cx.notify();
+                    },
+                )));
+            }
+        }
+
         if query.starts_with('>') {
-            for (i, help) in [">oku", ">böl", ">tablo", ">graf", ">tuval", ">tema", ">eşitle", ">günlük", ">adlandır yeni ad", ">sil", ">şablon ad"].iter().enumerate() {
+            for (i, help) in [">oku", ">böl", ">tablo", ">graf", ">imle", ">rastgele", ">kopyala", ">tuval", ">tema", ">eşitle", ">günlük", ">adlandır yeni ad", ">sil", ">şablon ad"].iter().enumerate() {
                 files.push(self.row(("help", i), help.to_string()));
             }
         }
@@ -580,6 +692,17 @@ impl Render for Rustidian {
         let properties: Vec<_> = vault::properties(shown)
             .into_iter()
             .map(|(key, value)| div().px_2().child(format!("{key}: {value}")))
+            .collect();
+        let bookmarks: Vec<_> = self
+            .bookmarks()
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                self.row(("mark", i), format!("★ {name}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_name(&name, window, cx)
+                    }))
+            })
             .collect();
         let tags: Vec<_> = vault::tags(shown)
             .into_iter()
@@ -746,6 +869,8 @@ impl Render for Rustidian {
             .p_2()
             .bg(self.color(SIDE))
             .overflow_y_scroll()
+            .child("Yer imleri")
+            .children(bookmarks)
             .child("Özellikler")
             .children(properties)
             .child("Bağlantılar")
